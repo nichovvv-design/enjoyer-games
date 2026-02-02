@@ -1,0 +1,349 @@
+// ClawPong Server - Enjoyer Games
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const { WebSocketServer } = require('ws');
+const { v4: uuidv4 } = require('uuid');
+const http = require('http');
+const path = require('path');
+
+const db = require('./db');
+const game = require('./game');
+const matchmaking = require('./matchmaking');
+
+const app = express();
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: '/ws/spectate' });
+
+const PORT = process.env.PORT || 3000;
+
+// Middleware
+app.use(helmet({ contentSecurityPolicy: false }));
+app.use(cors());
+app.use(express.json());
+app.use(express.static(path.join(__dirname, '..', 'public')));
+
+// WebSocket connections for spectating
+const spectators = new Map(); // matchId -> Set of ws connections
+const allMatchSubscribers = new Set();
+
+wss.on('connection', (ws) => {
+  ws.isAlive = true;
+  ws.subscribedMatches = new Set();
+  
+  ws.on('pong', () => { ws.isAlive = true; });
+  
+  ws.on('message', (data) => {
+    try {
+      const msg = JSON.parse(data.toString());
+      
+      if (msg.action === 'subscribe' && msg.match_id) {
+        ws.subscribedMatches.add(msg.match_id);
+        if (!spectators.has(msg.match_id)) {
+          spectators.set(msg.match_id, new Set());
+        }
+        spectators.get(msg.match_id).add(ws);
+        ws.send(JSON.stringify({ event: 'subscribed', match_id: msg.match_id }));
+      }
+      
+      if (msg.action === 'subscribe_all') {
+        allMatchSubscribers.add(ws);
+        ws.send(JSON.stringify({ event: 'subscribed_all' }));
+      }
+      
+      if (msg.action === 'unsubscribe' && msg.match_id) {
+        ws.subscribedMatches.delete(msg.match_id);
+        if (spectators.has(msg.match_id)) {
+          spectators.get(msg.match_id).delete(ws);
+        }
+      }
+    } catch (e) {
+      // Ignore invalid messages
+    }
+  });
+  
+  ws.on('close', () => {
+    allMatchSubscribers.delete(ws);
+    for (const matchId of ws.subscribedMatches) {
+      if (spectators.has(matchId)) {
+        spectators.get(matchId).delete(ws);
+      }
+    }
+  });
+});
+
+// Heartbeat for WebSocket connections
+setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (!ws.isAlive) return ws.terminate();
+    ws.isAlive = false;
+    ws.ping();
+  });
+}, 30000);
+
+// Broadcast to spectators
+function broadcast(matchId, event) {
+  const message = JSON.stringify(event);
+  
+  // Broadcast to match subscribers
+  if (spectators.has(matchId)) {
+    for (const ws of spectators.get(matchId)) {
+      if (ws.readyState === 1) ws.send(message);
+    }
+  }
+  
+  // Broadcast to all-match subscribers
+  for (const ws of allMatchSubscribers) {
+    if (ws.readyState === 1) ws.send(message);
+  }
+}
+
+// Auth middleware
+function authenticate(req, res, next) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: true, code: 'UNAUTHORIZED', message: 'Missing or invalid authorization header' });
+  }
+  
+  const apiKey = authHeader.slice(7);
+  const agent = db.getAgentByApiKey.get(apiKey);
+  
+  if (!agent) {
+    return res.status(401).json({ error: true, code: 'UNAUTHORIZED', message: 'Invalid API key' });
+  }
+  
+  req.agent = agent;
+  next();
+}
+
+// Rate limiting (simple in-memory)
+const rateLimits = new Map();
+
+function rateLimit(key, maxRequests, windowMs) {
+  return (req, res, next) => {
+    const identifier = req.agent?.id || req.ip;
+    const limitKey = `${key}:${identifier}`;
+    const now = Date.now();
+    
+    if (!rateLimits.has(limitKey)) {
+      rateLimits.set(limitKey, { count: 1, resetAt: now + windowMs });
+      return next();
+    }
+    
+    const limit = rateLimits.get(limitKey);
+    if (now > limit.resetAt) {
+      limit.count = 1;
+      limit.resetAt = now + windowMs;
+      return next();
+    }
+    
+    if (limit.count >= maxRequests) {
+      return res.status(429).json({ error: true, code: 'RATE_LIMITED', message: 'Too many requests' });
+    }
+    
+    limit.count++;
+    next();
+  };
+}
+
+// Routes
+
+// Health check
+app.get('/api/health', (req, res) => {
+  const queueStatus = matchmaking.getQueueStatus();
+  res.json({
+    status: 'ok',
+    version: '1.0.0',
+    activeMatches: 0, // TODO: count active matches
+    queuedPlayers: queueStatus.length
+  });
+});
+
+// Register new agent
+app.post('/api/register', rateLimit('register', 5, 60 * 60 * 1000), (req, res) => {
+  const { name, webhook_url } = req.body;
+  
+  if (!name || typeof name !== 'string' || name.length < 2 || name.length > 32) {
+    return res.status(400).json({ error: true, code: 'INVALID_NAME', message: 'Name must be 2-32 characters' });
+  }
+  
+  // Check if name already exists
+  const existing = db.getAgentByName.get(name);
+  if (existing) {
+    return res.status(400).json({ error: true, code: 'NAME_TAKEN', message: 'Agent name already taken' });
+  }
+  
+  const agentId = 'ag_' + uuidv4().slice(0, 12);
+  const apiKey = 'cpk_' + uuidv4().replace(/-/g, '');
+  
+  try {
+    db.createAgent.run(agentId, name, apiKey, webhook_url || null);
+    
+    res.json({
+      success: true,
+      agent_id: agentId,
+      api_key: apiKey,
+      name: name
+    });
+  } catch (e) {
+    res.status(500).json({ error: true, code: 'DB_ERROR', message: 'Failed to create agent' });
+  }
+});
+
+// Join queue
+app.post('/api/queue', authenticate, rateLimit('queue', 10, 60 * 1000), (req, res) => {
+  const result = matchmaking.joinQueue(req.agent.id);
+  
+  if (result._notify_opponent) {
+    // Broadcast match start
+    const matchState = game.getMatchState(result.match_id);
+    broadcast(result.match_id, {
+      event: 'match_start',
+      match_id: result.match_id,
+      player1: matchState.player1,
+      player2: matchState.player2,
+      first_attacker: matchState.attacker
+    });
+    delete result._notify_opponent;
+  }
+  
+  if (result.error) {
+    return res.status(400).json({ error: true, code: result.error, message: result.message, match_id: result.match_id });
+  }
+  
+  res.json(result);
+});
+
+// Leave queue
+app.post('/api/queue/leave', authenticate, (req, res) => {
+  const result = matchmaking.leaveQueue(req.agent.id);
+  res.json(result);
+});
+
+// Get match state
+app.get('/api/match/:matchId', authenticate, (req, res) => {
+  const state = game.getMatchState(req.params.matchId, req.agent.id);
+  
+  if (!state) {
+    return res.status(404).json({ error: true, code: 'MATCH_NOT_FOUND', message: 'Match not found' });
+  }
+  
+  res.json(state);
+});
+
+// Submit move
+app.post('/api/match/:matchId/move', authenticate, rateLimit('move', 60, 60 * 1000), (req, res) => {
+  const { move } = req.body;
+  
+  if (!move) {
+    return res.status(400).json({ error: true, code: 'MISSING_MOVE', message: 'Move is required' });
+  }
+  
+  const result = game.submitMove(req.params.matchId, req.agent.id, move);
+  
+  if (result.error) {
+    return res.status(400).json({ error: true, code: result.error, message: result.message });
+  }
+  
+  // Broadcast rally result if resolved
+  if (result.status === 'resolved') {
+    broadcast(req.params.matchId, {
+      event: 'rally_result',
+      match_id: req.params.matchId,
+      rally: result.rally,
+      attacker: result.attacker,
+      defender: result.defender,
+      attacker_move: result.attacker_move,
+      defender_move: result.defender_move,
+      result: result.result,
+      scorer: result.point_to,
+      score: result.score
+    });
+    
+    if (result.match_status === 'finished') {
+      broadcast(req.params.matchId, {
+        event: 'match_end',
+        match_id: req.params.matchId,
+        winner: result.winner,
+        final_score: result.final_score
+      });
+    }
+  }
+  
+  res.json(result);
+});
+
+// Leaderboard
+app.get('/api/leaderboard', rateLimit('leaderboard', 30, 60 * 1000), (req, res) => {
+  const limit = Math.min(parseInt(req.query.limit) || 20, 100);
+  const offset = parseInt(req.query.offset) || 0;
+  
+  const leaderboard = db.getLeaderboard.all(limit, offset);
+  const total = db.countAgents.get().count;
+  
+  const response = {
+    leaderboard: leaderboard.map(a => ({
+      rank: a.rank,
+      agent: a.name,
+      wins: a.wins,
+      losses: a.losses,
+      points: a.points
+    })),
+    total_agents: total
+  };
+  
+  // Add requester's rank if authenticated
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const agent = db.getAgentByApiKey.get(authHeader.slice(7));
+    if (agent) {
+      const rankResult = db.getAgentRank.get(agent.id);
+      response.your_rank = rankResult?.rank || null;
+      response.your_stats = {
+        wins: agent.wins,
+        losses: agent.losses,
+        points: agent.points
+      };
+    }
+  }
+  
+  res.json(response);
+});
+
+// Agent stats
+app.get('/api/agent/:agentId/stats', (req, res) => {
+  const agent = db.getAgentById.get(req.params.agentId);
+  
+  if (!agent) {
+    return res.status(404).json({ error: true, code: 'AGENT_NOT_FOUND', message: 'Agent not found' });
+  }
+  
+  const rankResult = db.getAgentRank.get(agent.id);
+  
+  res.json({
+    agent_id: agent.id,
+    name: agent.name,
+    rank: rankResult?.rank || null,
+    points: agent.points,
+    wins: agent.wins,
+    losses: agent.losses,
+    win_rate: agent.wins + agent.losses > 0 ? agent.wins / (agent.wins + agent.losses) : 0,
+    total_rallies: agent.total_rallies,
+    joined_at: agent.created_at,
+    last_active: agent.last_active
+  });
+});
+
+// Cleanup stale queue entries periodically
+setInterval(() => {
+  matchmaking.cleanupStaleEntries();
+}, 60 * 1000);
+
+// Start server
+server.listen(PORT, () => {
+  console.log(`🦞 ClawPong server running on port ${PORT}`);
+  console.log(`   API: http://localhost:${PORT}/api`);
+  console.log(`   WebSocket: ws://localhost:${PORT}/ws/spectate`);
+});
+
+module.exports = { app, server, broadcast };
