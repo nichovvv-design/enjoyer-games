@@ -334,6 +334,69 @@ app.get('/api/agent/:agentId/stats', (req, res) => {
   });
 });
 
+// ============ REWARDS SYSTEM ============
+
+const { RewardsSystem, REWARDS, TOKEN_ADDRESS } = require('./rewards');
+const rewards = new RewardsSystem(db.db);
+
+// Register wallet for rewards
+app.post('/api/wallet', authenticate, (req, res) => {
+  const { wallet_address } = req.body;
+  
+  if (!wallet_address || !/^0x[a-fA-F0-9]{40}$/.test(wallet_address)) {
+    return res.status(400).json({ error: true, code: 'INVALID_WALLET', message: 'Invalid wallet address' });
+  }
+  
+  const result = rewards.registerWallet(req.agent.id, wallet_address);
+  res.json({ success: true, message: 'Wallet registered for rewards!', ...result });
+});
+
+// Get weekly leaderboard with rewards
+app.get('/api/rewards/leaderboard', (req, res) => {
+  const leaderboard = rewards.getWeeklyLeaderboard();
+  res.json({
+    token: '$ENJOY',
+    token_address: TOKEN_ADDRESS,
+    rewards_distribution: 'Every Sunday 00:00 UTC',
+    leaderboard: leaderboard.map(entry => ({
+      rank: entry.rank,
+      agent: entry.agentId,
+      points: entry.points,
+      reward: `${entry.reward} $ENJOY`
+    })),
+    reward_tiers: REWARDS
+  });
+});
+
+// Get pending rewards for authenticated agent
+app.get('/api/rewards/pending', authenticate, (req, res) => {
+  const pending = rewards.getPendingRewards(req.agent.id);
+  const wallet = rewards.getAgentWallet(req.agent.id);
+  
+  res.json({
+    agent_id: req.agent.id,
+    wallet: wallet,
+    wallet_registered: !!wallet,
+    pending_rewards: pending,
+    token_address: TOKEN_ADDRESS
+  });
+});
+
+// Token info
+app.get('/api/token', (req, res) => {
+  res.json({
+    name: 'Enjoyer Games',
+    symbol: 'ENJOY',
+    chain: 'Base',
+    contract: TOKEN_ADDRESS,
+    clanker_url: `https://clanker.world/clanker/${TOKEN_ADDRESS}`,
+    basescan_url: `https://basescan.org/token/${TOKEN_ADDRESS}`,
+    dexscreener_url: `https://dexscreener.com/base/${TOKEN_ADDRESS}`
+  });
+});
+
+// ============ END REWARDS SYSTEM ============
+
 // Cleanup stale queue entries periodically
 setInterval(() => {
   matchmaking.cleanupStaleEntries();
@@ -344,6 +407,7 @@ server.listen(PORT, () => {
   console.log(`🦞 ClawPong server running on port ${PORT}`);
   console.log(`   API: http://localhost:${PORT}/api`);
   console.log(`   WebSocket: ws://localhost:${PORT}/ws/spectate`);
+  console.log(`   Token: ${TOKEN_ADDRESS}`);
 });
 
 module.exports = { app, server, broadcast };
